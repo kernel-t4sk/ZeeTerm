@@ -23,8 +23,11 @@
 # 不设 path 过滤：共享库或 Cargo.lock 变化必须同时触发所有任务。
 name: CI
 
-# 默认仅手动触发全平台检查；日常 push / PR 仅由 windows-build.yml 构建 Windows 版本。
+# push 在所有分支触发（构建并打包 Windows / Linux / macOS 全平台产物）；PR 与手动触发同样生效。
 on:
+  push:
+    branches: ["**"]
+  pull_request:
   workflow_dispatch:
 
 permissions:

@@ -2,17 +2,12 @@
 # 检查、编译与打包，并上传 Windows 安装包（NSIS .exe）和免安装便携版（.zip）作为构建产物。
 #
 # 触发方式：
-# - 推送任意分支（`push`）
-# - 外部 fork 的 Pull Request（同仓库分支开 PR 时已由 push 触发，不再重复跑）
-# - 手动触发（`workflow_dispatch`，可选跳过单元测试快速出包）
+# - 仅手动触发（`workflow_dispatch`，可选跳过单元测试快速出包 Windows x64）；日常 push / PR 已由 ci.yml 构建全平台产物。
 #
 # 注意：本工作流只构建与验证 Windows x64 版本，不创建 Release，不依赖任何签名密钥。
 name: Windows Build
 
 on:
-  push:
-    branches: ["**"]
-  pull_request:
   workflow_dispatch:
     inputs:
       skip_tests:
