@@ -343,7 +343,7 @@ impl AltScrollback {
 
         let hist_len = self.rows.len();
         let mut matches = Vec::new();
-        let mut logical: Vec<(i32, usize, usize, char, Option<Box<[char]>>)> = Vec::new();
+        let mut logical: Vec<LogicalCell> = Vec::new();
         let mut folded: Vec<(char, usize)> = Vec::new();
         let mut screen_scratch = RowSnapshot {
             text: String::new(),
@@ -452,11 +452,9 @@ fn flush_logical_line(
     push_built_row(cur, false, out);
 }
 
-fn push_row_cells_into_logical(
-    row: &RowSnapshot,
-    line: i32,
-    logical: &mut Vec<(i32, usize, usize, char, Option<Box<[char]>>)>,
-) {
+type LogicalCell = (i32, usize, usize, char, Option<Box<[char]>>);
+
+fn push_row_cells_into_logical(row: &RowSnapshot, line: i32, logical: &mut Vec<LogicalCell>) {
     let len = row.cells.len();
     for col in 0..len {
         let cell = &row.cells[col];
@@ -473,7 +471,7 @@ fn push_row_cells_into_logical(
 }
 
 fn find_matches_in_logical(
-    logical: &mut Vec<(i32, usize, usize, char, Option<Box<[char]>>)>,
+    logical: &mut Vec<LogicalCell>,
     folded: &mut Vec<(char, usize)>,
     needle: &[char],
     case_sensitive: bool,
@@ -945,7 +943,7 @@ impl AltVteTracker {
         match &mut self.phase {
             VtePhase::Ground => match byte {
                 0x1b => self.esc_hold = 1,
-                0x0a | 0x0b | 0x0c => feed_linefeed_captured(byte, alt, host),
+                0x0a..=0x0c => feed_linefeed_captured(byte, alt, host),
                 _ => host.feed_raw(&[byte]),
             },
             VtePhase::EscIntermediate => {
@@ -1231,7 +1229,7 @@ impl AltVteTracker {
                 inter: None,
                 overflow: false,
             };
-            host.feed_raw(&[b'[']);
+            host.feed_raw(b"[");
             return;
         }
         self.dispatch_esc_pair(false, byte, alt, host, now_unix);
@@ -1275,7 +1273,7 @@ impl AltVteTracker {
                 if !prefix.is_empty() {
                     host.feed_raw(prefix);
                 }
-                host.feed_raw(&[b']']);
+                host.feed_raw(b"]");
                 self.phase = VtePhase::Osc;
             }
             b'P' | b'X' | b'^' | b'_' => {
