@@ -1,0 +1,142 @@
+# ZeeTerm Windows 构建与检查工作流：在 windows-latest 上完成核心库与 GPUI 原生应用的
+# 检查、编译与打包，并上传 Windows 安装包（NSIS .exe）和免安装便携版（.zip）作为构建产物。
+#
+# 触发方式：
+# - 推送任意分支（`push`）
+# - 外部 fork 的 Pull Request（同仓库分支开 PR 时已由 push 触发，不再重复跑）
+# - 手动触发（`workflow_dispatch`，可选跳过单元测试快速出包）
+#
+# 注意：本工作流只构建与验证 Windows x64 版本，不创建 Release，不依赖任何签名密钥。
+name: Windows Build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "跳过单元测试，仅运行 fmt/clippy 检查并打包 Windows 产物"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  crates:
+    name: 核心库检查与测试（windows-latest）
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 取代码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: i18n 文案覆盖检查
+        shell: pwsh
+        run: ./scripts/check-i18n.ps1
+
+      - name: 装 Rust（按 rust-toolchain.toml，MSVC）
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo clippy --version
+
+      - name: 缓存 cargo 编译产物
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: crates-windows
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: "核心库 1/3 cargo fmt --check"
+        run: cargo fmt --all -- --check
+
+      - name: "核心库 2/3 cargo clippy"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: "核心库 3/3 cargo test"
+        if: ${{ inputs.skip_tests != true }}
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path $env:RUNNER_TEMP 'zeeterm-data-crates'
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $env:ZEETERM_DATA_DIR = $dataDir
+          cargo test --workspace --locked
+
+  native:
+    name: Windows 原生应用构建与打包（windows-latest）
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: 取代码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: 装 Rust（按 rust-toolchain.toml，MSVC）
+        shell: pwsh
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo clippy --version
+
+      # build.ps1 会同时编 native 工作区和根工作区的 zeeterm-mcp，两处 target 都缓存起来。
+      - name: 缓存 cargo 编译产物
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            native -> target
+          key: native-windows
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: "原生 1/5 cargo fmt --check"
+        run: cargo fmt --manifest-path native/Cargo.toml --all -- --check
+
+      - name: "原生 2/5 cargo clippy"
+        run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets --locked -- -D warnings
+
+      - name: "原生 3/5 cargo test"
+        if: ${{ inputs.skip_tests != true }}
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path $env:RUNNER_TEMP 'zeeterm-data-native'
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          $env:ZEETERM_DATA_DIR = $dataDir
+          cargo test --manifest-path native/Cargo.toml --workspace --locked
+
+      # release 类配置（无 debug_assertions）下，ZEETERM_* 测试钩子必须读不到环境变量。
+      - name: "原生 4/5 gate 配置测试钩子检查（dev_hooks）"
+        if: ${{ inputs.skip_tests != true }}
+        run: cargo test --manifest-path native/Cargo.toml -p zeeterm-gpui --profile gate --locked dev_hooks
+
+      - name: 准备 NSIS（runner 镜像未预装时自动下载官方包并校验 SHA-256）
+        shell: pwsh
+        run: ./scripts/install-nsis.ps1
+
+      - name: "原生 5/5 编译 Release 并打 Windows 安装包与免安装版"
+        shell: pwsh
+        run: ./native/installer/build.ps1
+
+      - name: 上传 Windows 构建产物（安装包 + 便携版 zip）
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zeeterm-windows
+          path: |
+            native/installer/out/ZeeTerm-Setup-*.exe
+            native/installer/out/ZeeTerm-*-windows-x64-portable.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
