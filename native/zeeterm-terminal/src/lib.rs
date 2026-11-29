@@ -3430,12 +3430,12 @@ mod tests {
         term.feed(b"primary before\r\n");
         term.feed(b"\x1b[?1049h");
         for i in 0..40 {
-            term.feed(format!("alt line {i}\r\n").as_bytes());
+            term.feed(format!("alt line {i:02}\r\n").as_bytes());
         }
         assert!(term.alt_screen());
         assert!(term.history_size() >= 30, "history={}", term.history_size());
 
-        let found = term.search("alt line 3", false);
+        let found = term.search("alt line 03", false);
         assert_eq!(found.len(), 1);
         assert!(found[0].start.0 < 0, "旧行在备用屏回滚里：{found:?}");
         term.scroll_to_line(found[0].start.0);
@@ -3445,19 +3445,19 @@ mod tests {
             term.snapshot()
                 .rows
                 .iter()
-                .any(|row| row.text == "alt line 3")
+                .any(|row| row.text == "alt line 03")
         );
 
         let row_ix = term
             .snapshot()
             .rows
             .iter()
-            .position(|row| row.text == "alt line 3")
+            .position(|row| row.text == "alt line 03")
             .unwrap();
-        assert_eq!(term.text_between((row_ix, 0), (row_ix, 9)), "alt line 3");
+        assert_eq!(term.text_between((row_ix, 0), (row_ix, 10)), "alt line 03");
 
         term.scroll_to_top();
-        assert_eq!(term.snapshot().rows[0].text, "alt line 0");
+        assert_eq!(term.snapshot().rows[0].text, "alt line 00");
         term.scroll_to_bottom();
         assert_eq!(term.display_offset(), 0);
         assert!(term.cursor_visible().is_some());
