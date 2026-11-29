@@ -3428,7 +3428,7 @@ mod tests {
     fn alternate_screen_captures_scrolled_lines_for_scroll_search_and_copy() {
         let mut term = model(5, 30, 100);
         term.feed(b"primary before\r\n");
-        term.feed(b"\x1b[?1049h");
+        term.feed(b"\x1b[?1049h\x1b[H");
         for i in 0..40 {
             term.feed(format!("alt line {i:02}\r\n").as_bytes());
         }
