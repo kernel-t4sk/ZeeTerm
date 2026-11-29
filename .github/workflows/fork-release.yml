@@ -1,0 +1,289 @@
+# Fork Release：当推入 `publish-v*` 标签（或手动触发）时，验证 main 上唯一通过的全平台 CI 产物，
+# 校验 8 个跨平台安装包并生成 SHA256SUMS.txt，直接发布 `v<版本>` GitHub Release（不依赖更新签名私钥，不上传 latest.json）。
+name: Fork Release
+
+on:
+  push:
+    tags: ["publish-v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要发布的版本号（例如 1.1.4；留空则读取 Cargo.toml）"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: fork-release-${{ github.event_name == 'push' && github.ref_name || inputs.version || github.sha }}
+  cancel-in-progress: false
+
+env:
+  RUST_BACKTRACE: "1"
+
+jobs:
+  verify:
+    name: 校验版本、提交与全平台 CI 产物
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      commit: ${{ steps.check.outputs.commit }}
+      ci_run_id: ${{ steps.check.outputs.ci_run_id }}
+      windows_artifact_id: ${{ steps.check.outputs.windows_artifact_id }}
+      linux_artifact_id: ${{ steps.check.outputs.linux_artifact_id }}
+      linux_aarch64_artifact_id: ${{ steps.check.outputs.linux_aarch64_artifact_id }}
+      macos_artifact_id: ${{ steps.check.outputs.macos_artifact_id }}
+      macos_x64_artifact_id: ${{ steps.check.outputs.macos_x64_artifact_id }}
+
+    steps:
+      - name: 取代码（核对提交在 main 上）
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验版本号、更新说明与 CI 运行产物
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "$1" >&2; exit 1; }
+
+          head=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$head" origin/main || fail "提交 $head 不在 main 上。"
+
+          version=""
+          for manifest in native/Cargo.toml Cargo.toml; do
+            declared=$(awk '
+              /^\[workspace\.package\]/ { in_section = 1; next }
+              /^\[/ { in_section = 0 }
+              in_section && /^[[:space:]]*version[[:space:]]*=/ { gsub(/^[^"]*"|"[^"]*$/, ""); print; exit }
+            ' "$manifest")
+            [ -n "$declared" ] || fail "$manifest 里读不到 [workspace.package] 的 version。"
+            [ -z "$version" ] || [ "$declared" = "$version" ] || fail "两个工作区版本不一致：$declared / $version。"
+            version=$declared
+          done
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            expected_tag="publish-v$version"
+            [ "$REF_NAME" = "$expected_tag" ] || fail "标签 $REF_NAME 与 Cargo.toml 版本 $version 不一致（期望 $expected_tag）。"
+          elif [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$version" ]; then
+            fail "输入版本 $INPUT_VERSION 与 Cargo.toml 版本 $version 不一致。"
+          fi
+
+          for notes in "docs/release-notes/$version.md" "docs/release-notes/$version.en.md"; do
+            if [ ! -s "$notes" ] || [ -z "$(tr -d '[:space:]' < "$notes")" ]; then
+              fail "缺少或是空的：$notes"
+            fi
+          done
+
+          tag="v$version"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            fail "tag $tag 的 Release 已经存在，不会覆盖。"
+          fi
+
+          runs=$(gh api -X GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" -f head_sha="$head" -f branch=main -f event=push -f per_page=100)
+          matching=$(jq -c --arg sha "$head" --arg repo "$GH_REPO" '[.workflow_runs[]
+            | select(.head_sha == $sha and .event == "push" and .head_branch == "main"
+                     and .path == ".github/workflows/ci.yml"
+                     and .repository.full_name == $repo and .head_repository.full_name == $repo)]' <<<"$runs")
+          count=$(jq length <<<"$matching")
+          [ "$count" -eq 1 ] || fail "提交 $head 在 main 上应恰好有 1 次 push 触发的 CI 运行，实际为 $count 次。"
+
+          run=$(jq -c '.[0]' <<<"$matching")
+          run_id=$(jq -r .id <<<"$run")
+          status=$(jq -r .status <<<"$run")
+          conclusion=$(jq -r '.conclusion // "none"' <<<"$run")
+          [ "$status" = completed ] && [ "$conclusion" = success ] || fail "CI 运行 $run_id 未成功：$status/$conclusion。"
+
+          artifacts=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/artifacts?per_page=100" | jq -s '[.[].artifacts[]]')
+          find_art() {
+            local name=$1
+            local hits
+            hits=$(jq -c --arg name "$name" --argjson id "$run_id" --arg sha "$head" '[.[]
+              | select(.name == $name and .expired == false and .workflow_run.id == $id and .workflow_run.head_sha == $sha)]' <<<"$artifacts")
+            [ "$(jq length <<<"$hits")" -eq 1 ] || fail "产物 $name 在 CI 运行 $run_id 中未找到或不唯一。"
+            jq -r '.[0].id' <<<"$hits"
+          }
+
+          {
+            echo "version=$version"
+            echo "commit=$head"
+            echo "ci_run_id=$run_id"
+            echo "windows_artifact_id=$(find_art zeeterm-windows)"
+            echo "linux_artifact_id=$(find_art zeeterm-linux)"
+            echo "linux_aarch64_artifact_id=$(find_art zeeterm-linux-aarch64)"
+            echo "macos_artifact_id=$(find_art zeeterm-macos)"
+            echo "macos_x64_artifact_id=$(find_art zeeterm-macos-x64)"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: 核对全端产物并发布 Release（无签名）
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      TARGET_COMMIT: ${{ needs.verify.outputs.commit }}
+
+    steps:
+      - name: 取代码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: 取回 Windows 包
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.windows_artifact_id }}
+          run-id: ${{ needs.verify.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          path: windows-dist
+
+      - name: 取回 Linux x86_64 包
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.linux_artifact_id }}
+          run-id: ${{ needs.verify.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          path: linux-dist
+
+      - name: 取回 Linux aarch64 包
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.linux_aarch64_artifact_id }}
+          run-id: ${{ needs.verify.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          path: linux-aarch64-dist
+
+      - name: 取回 macOS arm64 包
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.macos_artifact_id }}
+          run-id: ${{ needs.verify.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          path: macos-dist
+
+      - name: 取回 macOS x64 包
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.verify.outputs.macos_x64_artifact_id }}
+          run-id: ${{ needs.verify.outputs.ci_run_id }}
+          github-token: ${{ github.token }}
+          path: macos-x64-dist
+
+      - name: 核对 8 个全端安装包并生成 SHA256SUMS.txt 与正文
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./scripts/release-lib.ps1
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          function Get-Files([string]$dir) { @(Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $dir) -Recurse -File) }
+          function Assert-Names([string]$what, [object[]]$files, [string[]]$expected) {
+            $actual = @($files | ForEach-Object { $_.Name } | Sort-Object)
+            if (($actual -join '|') -ne (($expected | Sort-Object) -join '|')) {
+              throw "$what 文件清单不对：期望 [$($expected -join ', ')]，实际 [$($actual -join ', ')]。"
+            }
+            foreach ($f in $files) { if ($f.Length -le 0) { throw "$($f.Name) 是空文件。" } }
+          }
+
+          $v = $env:VERSION
+          $win = Get-Files 'windows-dist'
+          Assert-Names 'Windows 包' $win @("ZeeTerm-Setup-$v.exe", "ZeeTerm-$v-windows-x64-portable.zip")
+          $linux = Get-Files 'linux-dist'
+          Assert-Names 'Linux x86_64 包' $linux @("ZeeTerm-$v-linux-x86_64.deb", "ZeeTerm-$v-linux-x86_64.tar.gz")
+          $linuxArm = Get-Files 'linux-aarch64-dist'
+          Assert-Names 'Linux aarch64 包' $linuxArm @("ZeeTerm-$v-linux-aarch64.deb", "ZeeTerm-$v-linux-aarch64.tar.gz")
+          $mac = Get-Files 'macos-dist'
+          Assert-Names 'macOS arm64 包' $mac @("ZeeTerm-$v-macos-arm64.zip")
+          Assert-MacosZip $mac[0].FullName $v 'arm64'
+          $macX64 = Get-Files 'macos-x64-dist'
+          Assert-Names 'macOS x64 包' $macX64 @("ZeeTerm-$v-macos-x64.zip")
+          Assert-MacosZip $macX64[0].FullName $v 'x64'
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist\$v"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $orderedNames = @(
+            "ZeeTerm-Setup-$v.exe",
+            "ZeeTerm-$v-windows-x64-portable.zip",
+            "ZeeTerm-$v-linux-x86_64.deb",
+            "ZeeTerm-$v-linux-x86_64.tar.gz",
+            "ZeeTerm-$v-linux-aarch64.deb",
+            "ZeeTerm-$v-linux-aarch64.tar.gz",
+            "ZeeTerm-$v-macos-arm64.zip",
+            "ZeeTerm-$v-macos-x64.zip"
+          )
+          $allByName = @{}
+          foreach ($f in @($win) + @($linux) + @($linuxArm) + @($mac) + @($macX64)) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $dist $f.Name) -Force
+            $allByName[$f.Name] = Join-Path $dist $f.Name
+          }
+
+          $tick = [string][char]96
+          $sumsLines = @()
+          $shaBullets = @()
+          foreach ($name in $orderedNames) {
+            $sha = (Get-FileHash -LiteralPath $allByName[$name] -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumsLines += "$sha  $name"
+            $shaBullets += "- $tick$name${tick}: $tick$sha$tick"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), ($sumsLines -join "`n") + "`n", $utf8NoBom)
+
+          $zhNotes = (Get-Content -Raw -Encoding UTF8 -LiteralPath "docs/release-notes/$v.md") -replace "`r`n", "`n"
+          $enNotes = (Get-Content -Raw -Encoding UTF8 -LiteralPath "docs/release-notes/$v.en.md") -replace "`r`n", "`n"
+          $body = $zhNotes.Trim() + "`n`n---`n`n" + $enNotes.Trim() + "`n`n### SHA-256`n`n" + ($shaBullets -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $dist 'RELEASE_NOTES.md'), $body, $utf8NoBom)
+
+      - name: 创建 v${{ needs.verify.outputs.version }} Release 并上传全平台产物
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:VERSION
+          $tag = "v$v"
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist\$v"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag 已经存在，不会覆盖。" }
+
+          $assets = @(
+            (Join-Path $dist "ZeeTerm-Setup-$v.exe"),
+            (Join-Path $dist "ZeeTerm-$v-windows-x64-portable.zip"),
+            (Join-Path $dist "ZeeTerm-$v-linux-x86_64.deb"),
+            (Join-Path $dist "ZeeTerm-$v-linux-x86_64.tar.gz"),
+            (Join-Path $dist "ZeeTerm-$v-linux-aarch64.deb"),
+            (Join-Path $dist "ZeeTerm-$v-linux-aarch64.tar.gz"),
+            (Join-Path $dist "ZeeTerm-$v-macos-arm64.zip"),
+            (Join-Path $dist "ZeeTerm-$v-macos-x64.zip"),
+            (Join-Path $dist 'SHA256SUMS.txt')
+          )
+          $flags = @()
+          if ($v.Contains('-')) { $flags += '--prerelease' }
+
+          gh release create $tag @assets @flags `
+            --target $env:TARGET_COMMIT `
+            --title "ZeeTerm $v" `
+            --notes-file (Join-Path $dist 'RELEASE_NOTES.md')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($env:EVENT_NAME -eq 'push' -and $env:REF_NAME.StartsWith('publish-v')) {
+            gh api -X DELETE "repos/$env:GH_REPO/git/refs/tags/$env:REF_NAME"
+            if ($LASTEXITCODE -ne 0) { Write-Warning "临时标签 $env:REF_NAME 清理失败，Release 已成功发布。" }
+          }
+          Write-Host "已发布全平台 Release：$tag"
