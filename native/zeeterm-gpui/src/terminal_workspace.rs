@@ -481,6 +481,7 @@ pub(crate) struct Pane {
     /// 输入堵塞不会让它丢（见 `SshBackend` / `StreamBackend`）。
     open_size: Size,
     history: usize,
+    alt_screen_scrollback: bool,
     generation: u64,
     /// 这个窗格的 shell 是第几个在服务器上打开的（全进程递增）：同一条连接上有几个终端时，
     /// 跟随终端目录靠它和服务器上按打开顺序排的 shell 对号。
@@ -754,6 +755,7 @@ impl Pane {
             state: PaneState::Live,
             pending: None,
             history: crate::settings::DEFAULT_SCROLLBACK,
+            alt_screen_scrollback: true,
             generation,
             shell_seq: next_shell_seq(),
             terminal_id: None,
@@ -911,6 +913,7 @@ impl Pane {
             let at_line_start = pump.snapshot().cursor_col == 0;
             pump.feed_local(reconnect_marker(at_line_start, &local_clock()).as_bytes());
         }
+        pump.set_alt_screen_scrollback(self.alt_screen_scrollback);
         if let Some(log) = log {
             // 连接期间手动开的日志接着用，不再另开。
             pump.set_plain_log(log);
@@ -1107,6 +1110,7 @@ impl Pane {
     /// 旧终端里远端程序遗留的状态（备用屏幕、鼠标上报、隐藏光标……）先复位，新会话从干净的模式开始。
     fn replace_connection(&mut self, mut fresh: Pane) {
         fresh.id = self.id;
+        fresh.alt_screen_scrollback = self.alt_screen_scrollback;
         fresh.pump_mut().adopt_terminal(self.pump_mut());
         fresh.pump_mut().reset_terminal_for_new_session();
         // 自动重连的状态（第几次、原因）跟着窗格走，不因为换了连接而丢；手动重连在调用前已经把它清成空闲。
@@ -1183,6 +1187,12 @@ impl Pane {
     fn set_history(&mut self, history: usize) {
         self.history = history;
         self.pump_mut().set_history(history);
+        self.refresh();
+    }
+
+    fn set_alt_screen_scrollback(&mut self, enabled: bool) {
+        self.alt_screen_scrollback = enabled;
+        self.pump_mut().set_alt_screen_scrollback(enabled);
         self.refresh();
     }
 
@@ -2807,13 +2817,14 @@ impl TerminalWorkspace {
         cx: &mut Context<Self>,
     ) -> usize {
         let history = self.settings.scrollback;
-        let pane = Pane::start_ssh(
+        let mut pane = Pane::start_ssh(
             factory,
             Some(host_id),
             self.default_size,
             history,
             next_generation(),
         );
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         let index = self.tabs.push(Tab::new(title, pane));
         self.reset_interaction();
         cx.notify();
@@ -2834,7 +2845,8 @@ impl TerminalWorkspace {
             label: label.clone(),
         });
         let history = self.settings.scrollback;
-        let pane = Pane::start_quick(spec, None, self.default_size, history, next_generation());
+        let mut pane = Pane::start_quick(spec, None, self.default_size, history, next_generation());
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         let index = self.tabs.push(Tab::new(label, pane));
         self.reset_interaction();
         cx.notify();
@@ -2851,7 +2863,8 @@ impl TerminalWorkspace {
         cx: &mut Context<Self>,
     ) {
         let history = self.settings.scrollback;
-        let pane = Pane::start_ssh(factory, Some(host_id), size, history, next_generation());
+        let mut pane = Pane::start_ssh(factory, Some(host_id), size, history, next_generation());
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         self.replace_with_tab(Tab::new(
             format!("{}{host_id}", crate::i18n::t(TermMsg::TabTitlePrefix)),
             pane,
@@ -2882,13 +2895,14 @@ impl TerminalWorkspace {
     /// 「+」：一个空白标签，等用户在里面选主机。
     pub(crate) fn new_empty_tab(&mut self, cx: &mut Context<Self>) -> usize {
         let history = self.settings.scrollback;
-        let pane = Pane::placeholder(
+        let mut pane = Pane::placeholder(
             self.default_size,
             history,
             next_generation(),
             None,
             PaneState::Empty,
         );
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         let index = self
             .tabs
             .push(Tab::new(crate::i18n::t(TermMsg::NewTab).to_owned(), pane));
@@ -2906,6 +2920,7 @@ impl TerminalWorkspace {
     ) -> bool {
         let size = self.default_size;
         let history = self.settings.scrollback;
+        let alt_scrollback = self.settings.alt_screen_scrollback;
         let Some(tab) = self.tabs.active_mut() else {
             return false;
         };
@@ -2914,13 +2929,9 @@ impl TerminalWorkspace {
         }
         tab.title = title;
         // 空白标签里即使被分过屏，选了主机也是整个标签换成一个窗格。
-        tab.reset_to(Pane::start_ssh(
-            None,
-            Some(host_id),
-            size,
-            history,
-            next_generation(),
-        ));
+        let mut pane = Pane::start_ssh(None, Some(host_id), size, history, next_generation());
+        pane.set_alt_screen_scrollback(alt_scrollback);
+        tab.reset_to(pane);
         self.reset_interaction();
         cx.notify();
         true
@@ -2944,12 +2955,13 @@ impl TerminalWorkspace {
         let size = source.snapshot.size;
         let title = tab.title.clone();
         let history = self.settings.scrollback;
-        let pane = match (&source.quick, source.host_id) {
+        let mut pane = match (&source.quick, source.host_id) {
             (Some(spec), _) => {
                 Pane::start_quick(Arc::clone(spec), factory, size, history, next_generation())
             }
             (None, host_id) => Pane::start_ssh(factory, host_id, size, history, next_generation()),
         };
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         self.tabs.insert_after(index, Tab::new(title, pane));
         self.reset_interaction();
         cx.notify();
@@ -3076,7 +3088,11 @@ impl TerminalWorkspace {
     }
 
     /// 新窗口接管一个已经存在的标签：先结束原有窗格，日志和会话不能留在新窗口里。
-    pub(crate) fn replace_with_tab(&mut self, tab: Tab) {
+    pub(crate) fn replace_with_tab(&mut self, mut tab: Tab) {
+        let alt_scrollback = self.settings.alt_screen_scrollback;
+        for pane in &mut tab.panes {
+            pane.set_alt_screen_scrollback(alt_scrollback);
+        }
         for old in self.tabs.remove_all() {
             Self::close_tab_panes(old);
         }
@@ -3125,7 +3141,8 @@ impl TerminalWorkspace {
     /// 离线演示标签（不连任何主机，键入内容本地回显）：只有调试窗口用。
     #[cfg(debug_assertions)]
     pub(crate) fn push_offline_tab(&mut self, title: &str, size: Size) -> usize {
-        let pane = Pane::new(size, self.settings.scrollback, next_generation());
+        let mut pane = Pane::new(size, self.settings.scrollback, next_generation());
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         let index = self.tabs.push(Tab::new(title.to_owned(), pane));
         self.reset_interaction();
         index
@@ -3643,6 +3660,7 @@ impl TerminalWorkspace {
         } else {
             Pane::start_ssh(factory, host_id, half, history, next_generation())
         };
+        pane.set_alt_screen_scrollback(self.settings.alt_screen_scrollback);
         if host_id.is_none() && quick.is_none() && !blank {
             for i in 0..5 {
                 let _ = pane.write_as(

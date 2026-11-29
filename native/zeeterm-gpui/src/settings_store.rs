@@ -314,6 +314,8 @@ pub struct WindowEffects {
     pub font_family: bool,
     /// 回滚行数变了：已开的窗格按新上限裁剪 / 放宽。
     pub scrollback: Option<usize>,
+    /// 备用屏保留回滚开关变了：已开的窗格同步启用 / 清空备用屏历史。
+    pub alt_screen_scrollback: Option<bool>,
     /// 应用级的高亮规则和这个窗口手里的不一样：换成这一份（别的窗口改的）。
     /// 自己改的规则已经先写进了窗口，两边一致时是 `None`，不会重复处理。
     pub adopt_rules: Option<Vec<HighlightRule>>,
@@ -337,6 +339,8 @@ pub fn window_effects(
     WindowEffects {
         font_family: before.font_family != after.font_family,
         scrollback: (before.scrollback != after.scrollback).then_some(after.scrollback),
+        alt_screen_scrollback: (before.alt_screen_scrollback != after.alt_screen_scrollback)
+            .then_some(after.alt_screen_scrollback),
         adopt_rules: (incoming != local_rules).then_some(incoming),
         release_ime: before.ime_english && !after.ime_english,
         reset_blink: before.cursor_blink != after.cursor_blink,
@@ -909,6 +913,7 @@ mod tests {
         let after = UiSettings {
             highlight_rules: Some(other.clone()),
             scrollback: 20_000,
+            alt_screen_scrollback: false,
             font_family: "Consolas".to_owned(),
             ime_english: false,
             cursor_blink: false,
@@ -917,6 +922,7 @@ mod tests {
         let effects = window_effects(&before, &after, &own_rules);
         assert_eq!(effects.adopt_rules, Some(other.clone()));
         assert_eq!(effects.scrollback, Some(20_000));
+        assert_eq!(effects.alt_screen_scrollback, Some(false));
         assert!(effects.font_family && effects.release_ime && effects.reset_blink);
 
         // 自己改的规则：窗口先改了自己的，再写进设置，两边一致 -> 不重复处理。

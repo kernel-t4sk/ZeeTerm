@@ -89,6 +89,13 @@ impl TerminalWorkspace {
                     .update(cx, |state, cx| state.set_value(lines as f32, window, cx));
             }
         }
+        if let Some(enabled) = effects.alt_screen_scrollback {
+            for tab in self.tabs.items_mut() {
+                for pane in &mut tab.panes {
+                    pane.set_alt_screen_scrollback(enabled);
+                }
+            }
+        }
         // 高亮规则也是应用级的：别的窗口改了，这里换成同一份并重新扫描。自己改的规则
         // 已经先写进 `self.highlight.rules` 了，两边一致就什么都不用做。
         if let Some(incoming) = effects.adopt_rules {
@@ -236,6 +243,12 @@ impl TerminalWorkspace {
             return;
         }
         self.update_settings(cx, move |s| s.scrollback = lines);
+        cx.notify();
+    }
+
+    /// 「备用屏幕保留回滚历史」：对所有已开窗格立刻生效。
+    pub(crate) fn toggle_alt_screen_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.update_settings(cx, |s| s.alt_screen_scrollback = !s.alt_screen_scrollback);
         cx.notify();
     }
 

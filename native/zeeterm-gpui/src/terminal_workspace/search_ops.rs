@@ -646,4 +646,34 @@ mod tests {
         state.current = Some(2);
         assert_eq!(state.count_label(), "3/10000+");
     }
+
+    #[test]
+    fn searches_and_scrolls_lines_scrolled_off_in_alternate_screen() {
+        let mut pane = Pane::new(SIZE, 1000, 1);
+        pane.pump_mut().on_data(1, b"\x1b[?1049h\x1b[1;5r");
+        for i in 0..30 {
+            pane.pump_mut()
+                .on_data(1, format!("screen log {i}\r\n").as_bytes());
+        }
+        // 第 6 行当成 screen 底部状态栏固定住，不参与滚动。
+        pane.pump_mut().on_data(1, b"\x1b[6;1H[0] bash");
+        pane.refresh();
+
+        let mut state = searcher(&pane, "screen log");
+        state.run(&mut pane, true);
+        assert_eq!(state.matches.len(), 30);
+
+        state.step(&mut pane, true);
+        assert_eq!(state.current, Some(0));
+        assert!(
+            pane.snapshot.display_offset > 0,
+            "滚动跳到备用屏历史里的命中"
+        );
+        assert!(
+            pane.snapshot
+                .rows
+                .iter()
+                .any(|row| row.text == "screen log 0")
+        );
+    }
 }

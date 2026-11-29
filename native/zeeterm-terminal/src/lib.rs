@@ -10,9 +10,13 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod alt_scrollback;
 pub mod osc;
 mod rowlog;
 
+use alt_scrollback::{
+    AltCaptureHost, AltCaptureView, AltScrollback, AltVteTracker, blank_cell, rebuild_row_text,
+};
 use rowlog::{FEED_SLICE, HISTORY_SLACK, MAX_SYNC_SCROLL, RowLog};
 
 pub use osc::{
@@ -330,6 +334,9 @@ pub struct TerminalModel {
     /// Alacritty 的回滚上限现在是不是被临时抬高了（同步更新期间，见 [`Self::reserve_scroll`]）；
     /// 记账（`trim_history`）时要还原。
     cap_raised: bool,
+    /// 备用屏幕（`screen` / `tmux` / `less` 等）的独立有界回滚与序列跟踪。
+    alt_scrollback: AltScrollback,
+    alt_vte: AltVteTracker,
 }
 
 /// 行号 / 时间戳栏里一行的内容（V2-U49）。
@@ -396,6 +403,8 @@ impl TerminalModel {
             rowlog: RowLog::default(),
             main_history: 0,
             cap_raised: false,
+            alt_scrollback: AltScrollback::new(history, size.rows),
+            alt_vte: AltVteTracker::new(),
         }
     }
 
@@ -423,7 +432,7 @@ impl TerminalModel {
             cursor_row: grid.cursor.point.line.0.max(0) as usize,
             cursor_col: grid.cursor.point.column.0,
             alt_screen: self.alt_screen(),
-            display_offset: grid.display_offset(),
+            display_offset: self.display_offset(),
             revision: self.revision,
             content_revision: self.content_revision,
         }
@@ -501,15 +510,45 @@ impl TerminalModel {
     }
 
     fn expire_sync_at(&mut self, now: Instant) -> bool {
+        if let Some(sync_bytes) = self.alt_scrollback.take_expired_sync(now) {
+            let unix = unix_now();
+            let mut host = TermHostMut {
+                term: &mut self.term,
+                processor: &mut self.processor,
+                history_limit: self.history_limit,
+                rowlog: &mut self.rowlog,
+                main_history: &mut self.main_history,
+                cap_raised: &mut self.cap_raised,
+            };
+            self.alt_vte.replay_alt_sync(
+                &sync_bytes,
+                &mut self.alt_scrollback,
+                &mut host,
+                unix,
+                now,
+            );
+            self.revision += 1;
+            self.content_revision += 1;
+            return true;
+        }
         let Some(deadline) = self.processor.sync_timeout().sync_timeout() else {
             return false;
         };
         if now < deadline {
             return false;
         }
+        let was_alt = self.alt_screen();
         // 攒着的输出这一下全部应用，滚出的行数可能远超余量：先给网格抬高上限，免得悄悄丢行没人数。
         self.reserve_scroll(0);
         self.processor.stop_sync(&mut self.term);
+        if !was_alt && self.alt_screen() {
+            self.alt_scrollback
+                .reset_region(self.term.grid().screen_lines());
+        } else if was_alt && !self.alt_screen() {
+            self.alt_scrollback.clear();
+            self.alt_scrollback
+                .reset_region(self.term.grid().screen_lines());
+        }
         self.track_rows(unix_now());
         self.revision += 1;
         self.content_revision += 1;
@@ -625,92 +664,50 @@ impl TerminalModel {
         }
     }
 
-    /// 把一段字节交给状态机，每 [`FEED_SLICE`] 字节记一次账（见 `rowlog`）。
+    /// 把一段字节交给状态机：主屏走原有按 `FEED_SLICE` 记账路径，备用屏按滚动边界捕获历史。
     fn advance_tracked(&mut self, bytes: &[u8], now: Option<i64>) {
-        for chunk in bytes.chunks(FEED_SLICE) {
-            self.reserve_scroll(chunk.len());
-            self.processor.advance(&mut self.term, chunk);
-            self.track_rows(now);
-        }
+        let now_inst = Instant::now();
+        let mut host = TermHostMut {
+            term: &mut self.term,
+            processor: &mut self.processor,
+            history_limit: self.history_limit,
+            rowlog: &mut self.rowlog,
+            main_history: &mut self.main_history,
+            cap_raised: &mut self.cap_raised,
+        };
+        self.alt_vte
+            .feed(bytes, &mut self.alt_scrollback, &mut host, now, now_inst);
     }
 
-    /// 喂 `incoming` 字节之前，保证这一下滚出的行不会超过 Alacritty 的回滚上限（用户上限 + 余量）。
-    ///
-    /// 「每段滚动不超过余量」只在普通输出里成立。同步更新（`CSI ?2026h`）期间解析器把输出攒在
-    /// 自己的缓冲里，收尾（`?2026l`、超时、攒满）时一次性应用，攒了多少字节就可能一下滚出多少行，
-    /// 超出余量的老行被网格悄悄覆盖，`dropped` 就少记了，行号倒退。
-    /// 所以应用之前先按「已攒字节 + 这一段」把上限临时抬高（网格只在真滚出行时才分配内存），
-    /// 应用完由 `trim_history` 裁回用户的上限并还原。普通输出一个字节最多滚一行，这个界是够的。
-    /// 抬高有上限 [`MAX_SYNC_SCROLL`]：再大就是恶意输出，宁可少记也不吃光内存。
     fn reserve_scroll(&mut self, incoming: usize) {
-        if self.alt_screen() {
-            return;
-        }
-        let reach = self.processor.sync_bytes_count().saturating_add(incoming);
-        if reach <= HISTORY_SLACK {
-            return;
-        }
-        let cap = self
-            .history_limit
-            .saturating_add(reach.min(MAX_SYNC_SCROLL));
-        self.term.grid_mut().update_history(cap);
-        self.cap_raised = true;
+        reserve_scroll_with(
+            &mut self.term,
+            &self.processor,
+            self.history_limit,
+            &mut self.cap_raised,
+            incoming,
+        );
     }
 
-    /// 把主屏幕的回滚裁回用户设的上限，裁掉的行数记进 `dropped`。
-    ///
-    /// 只能在主屏幕上调用：备用屏幕的网格没有回滚。先收紧再放宽上限是 Alacritty 唯一公开的
-    /// 「裁掉最老的行」的办法（`Grid::update_history` 只收不放，上限要再设回去）。
-    fn trim_history(&mut self) {
-        let limit = self.history_limit;
-        let grid = self.term.grid_mut();
-        let history = grid.history_size();
-        if history > limit {
-            self.rowlog.dropped += (history - limit) as u64;
-            grid.update_history(limit);
-            grid.update_history(limit.saturating_add(HISTORY_SLACK));
-        } else if self.cap_raised {
-            grid.update_history(limit.saturating_add(HISTORY_SLACK));
-        }
-        self.cap_raised = false;
-        self.main_history = grid.history_size();
-    }
-
-    /// 喂完一小段输出后的记账：裁回滚、给新出现的行记收到的时间。备用屏幕上什么也不做
-    /// （全屏程序的画面不编号；它进出时主屏幕的行不变）。
     fn track_rows(&mut self, now: Option<i64>) {
-        if self.alt_screen() {
-            return;
-        }
-        self.trim_history();
-        let grid = self.term.grid();
-        let history = grid.history_size() as u64;
-        let rows = grid.screen_lines();
-        let cursor_row = grid.cursor.point.line.0.max(0) as usize;
-        let log = &mut self.rowlog;
-        let screen_top = log.dropped + history;
-        if log.stale {
-            // 备用屏幕期间改过列数：旧记录对不上了，从现在起重新记，已有的行显示空。
-            log.clear_times();
-            log.stamped_upto = screen_top;
-            log.stale = false;
-        }
-        log.fit(screen_top + rows as u64);
-        // 刚滚进回滚的行不会再变了：没有时间的补上。
-        for abs in log.stamped_upto.max(log.dropped)..screen_top {
-            log.stamp(abs, now);
-        }
-        log.stamped_upto = screen_top;
-        // 屏幕上：光标已经走过的行（在光标上方）、或者有内容的行算「收到过输出」；光标所在的空行还没有。
-        for row_ix in 0..rows {
-            let abs = screen_top + row_ix as u64;
-            if log.time_of(abs).is_some() {
-                continue;
-            }
-            if row_ix < cursor_row || !grid[Line(row_ix as i32)].is_clear() {
-                log.stamp(abs, now);
-            }
-        }
+        track_rows_with(
+            &mut self.term,
+            self.history_limit,
+            &mut self.rowlog,
+            &mut self.main_history,
+            &mut self.cap_raised,
+            now,
+        );
+    }
+
+    fn trim_history(&mut self) {
+        trim_history_with(
+            &mut self.term,
+            self.history_limit,
+            &mut self.rowlog,
+            &mut self.main_history,
+            &mut self.cap_raised,
+        );
     }
 
     /// 这一行是不是软折行的前半段（延续到下一行）：和 Alacritty 自己一样只看行尾格。
@@ -832,9 +829,13 @@ impl TerminalModel {
     }
 
     /// 在屏幕 + 回滚缓冲里找 `query`（按字面量，不是正则），结果按位置从旧到新排。
-    /// 跨软换行的命中也能找到；备用屏幕上只搜得到备用屏幕的内容（主屏幕的回滚此时不在网格里）。
+    /// 跨软换行的命中也能找到；备用屏幕开启备用回滚时也会在备用回滚历史里一起找。
     /// 命中数封顶 [`MAX_SEARCH_MATCHES`]。空查询没有命中。
     pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            let host = TermHostRef { term: &self.term };
+            return self.alt_scrollback.search(&host, query, case_sensitive);
+        }
         if query.is_empty() {
             return Vec::new();
         }
@@ -859,6 +860,12 @@ impl TerminalModel {
 
     /// 让网格行 `line`（负数在回滚里）出现在可见区；本来就看得见就不动，否则把它放到大约居中的位置。
     pub fn scroll_to_line(&mut self, line: i32) {
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            self.alt_scrollback
+                .scroll_to_line(line, self.term.grid().screen_lines());
+            self.revision += 1;
+            return;
+        }
         let rows = self.term.grid().screen_lines() as i32;
         let offset = self.term.grid().display_offset() as i32;
         let top = -offset;
@@ -911,6 +918,8 @@ impl TerminalModel {
     pub fn reset_for_new_session(&mut self) {
         // 断线时可能正卡在半截转义序列（比如 OSC 字符串）里，不换掉解析器的话后面的文字都会被吞。
         self.processor = Processor::new();
+        self.alt_vte.reset();
+        self.alt_scrollback.clear();
         // 扫描器的半截序列和还没取走的标记也是旧会话的：一起作废。
         self.osc.reset();
         self.osc_guard.reset();
@@ -951,6 +960,8 @@ impl TerminalModel {
         );
         let restore = format!("\x1b[{};{}H", cursor.line.0.max(0) + 1, cursor.column.0 + 1);
         self.processor.advance(&mut self.term, restore.as_bytes());
+        self.alt_scrollback
+            .reset_region(self.term.grid().screen_lines());
         self.revision += 1;
         self.content_revision += 1;
     }
@@ -965,6 +976,7 @@ impl TerminalModel {
             None
         };
         self.term.resize(size);
+        self.alt_scrollback.resize(size.cols, size.rows);
         if reflows && carried.is_none() {
             self.rowlog.stale = true;
         }
@@ -992,6 +1004,7 @@ impl TerminalModel {
         };
         self.term.set_options(model_config(history));
         self.history_limit = history;
+        self.alt_scrollback.set_limit(history);
         self.cap_raised = false;
         let after = if alt {
             before.min(history.saturating_add(HISTORY_SLACK))
@@ -1013,20 +1026,62 @@ impl TerminalModel {
         self.history_limit
     }
 
+    /// 开关「在备用屏幕保留回滚历史」（默认开）。关掉时立刻清空已攒的备用屏回滚。
+    pub fn set_alt_screen_scrollback(&mut self, enabled: bool) {
+        if self.alt_scrollback.is_enabled() == enabled {
+            return;
+        }
+        if !enabled {
+            if let Some(buffered) = self.alt_scrollback.take_sync() {
+                let was_alt = self.alt_screen();
+                self.processor.advance(&mut self.term, &buffered);
+                if was_alt && !self.alt_screen() {
+                    self.alt_scrollback
+                        .reset_region(self.term.grid().screen_lines());
+                    self.track_rows(unix_now());
+                }
+            }
+            self.alt_scrollback.set_enabled(false);
+        } else {
+            self.alt_scrollback.set_enabled(true);
+            self.alt_scrollback
+                .reset_region(self.term.grid().screen_lines());
+            self.alt_vte.reset();
+        }
+        self.revision += 1;
+        self.content_revision += 1;
+    }
+
+    pub fn alt_screen_scrollback(&self) -> bool {
+        self.alt_scrollback.is_enabled()
+    }
+
     /// 正数向下滚（看历史），负数向上滚。
     /// 正数向上翻历史，负数向下回当前。
     pub fn scroll(&mut self, delta: i32) {
-        self.term.scroll_display(Scroll::Delta(delta));
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            self.alt_scrollback.scroll(delta);
+        } else {
+            self.term.scroll_display(Scroll::Delta(delta));
+        }
         self.revision += 1;
     }
 
     pub fn scroll_to_top(&mut self) {
-        self.term.scroll_display(Scroll::Top);
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            self.alt_scrollback.scroll_to_top();
+        } else {
+            self.term.scroll_display(Scroll::Top);
+        }
         self.revision += 1;
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.term.scroll_display(Scroll::Bottom);
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            self.alt_scrollback.scroll_to_bottom();
+        } else {
+            self.term.scroll_display(Scroll::Bottom);
+        }
         self.revision += 1;
     }
 
@@ -1036,7 +1091,11 @@ impl TerminalModel {
     }
 
     pub fn display_offset(&self) -> usize {
-        self.term.grid().display_offset()
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            self.alt_scrollback.display_offset()
+        } else {
+            self.term.grid().display_offset()
+        }
     }
 
     pub fn size(&self) -> Size {
@@ -1048,7 +1107,11 @@ impl TerminalModel {
     }
 
     pub fn history_size(&self) -> usize {
-        self.term.grid().history_size()
+        if self.alt_screen() && self.alt_scrollback.is_enabled() {
+            self.alt_scrollback.len()
+        } else {
+            self.term.grid().history_size()
+        }
     }
 
     /// DECCKM：远端要求方向键用 SS3（`ESC O A`）。
@@ -1075,72 +1138,64 @@ impl TerminalModel {
     /// 光标可见时返回可见区坐标；滚回历史或远端隐藏光标时返回 `None`。
     pub fn cursor_visible(&self) -> Option<(usize, usize)> {
         let grid = self.term.grid();
-        if grid.display_offset() != 0 || !self.term.mode().contains(TermMode::SHOW_CURSOR) {
+        if self.display_offset() != 0 || !self.term.mode().contains(TermMode::SHOW_CURSOR) {
             return None;
         }
         let point = grid.cursor.point;
         Some((point.line.0.max(0) as usize, point.column.0))
     }
 
+    fn top_abs_line(&self) -> u64 {
+        let grid = self.term.grid();
+        if self.alt_screen() {
+            if self.alt_scrollback.is_enabled() {
+                let hist = self.alt_scrollback.len();
+                let off = self.alt_scrollback.display_offset();
+                self.alt_scrollback.dropped() + hist.saturating_sub(off) as u64
+            } else {
+                0
+            }
+        } else {
+            self.rowlog.dropped + grid.history_size().saturating_sub(grid.display_offset()) as u64
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let grid = self.term.grid();
         let rows_count = grid.screen_lines();
         let cols = grid.columns();
+        let alt_screen = self.alt_screen();
+        let use_alt = alt_screen && self.alt_scrollback.is_enabled();
+        let hist_len = self.alt_scrollback.len();
         // `display_offset` 是滚回历史的行数；可见区第 0 行对应 Line(-offset)。
-        let offset = grid.display_offset() as i32;
+        let offset = self.display_offset() as i32;
         let mut rows = Vec::with_capacity(rows_count);
 
         for row in 0..rows_count {
-            let mut text = String::with_capacity(cols);
-            let mut cells = Vec::with_capacity(cols);
-            // 软折行标志（WRAPLINE）打在这一行的行尾格上；重排后可能在行内其他格，任一格有就算。
-            let mut wrapped = false;
-            for col in 0..cols {
-                let cell = &grid[Line(row as i32 - offset)][Column(col)];
-                wrapped |= cell.flags.contains(Flags::WRAPLINE);
-                // 宽字符的占位格不进入文本，否则复制/搜索会多出空格。
-                if !cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    text.push(cell.c);
-                    if let Some(zerowidth) = cell.zerowidth() {
-                        text.extend(zerowidth);
-                    }
-                }
-                cells.push(CellSnapshot {
-                    ch: cell.c,
-                    fg: cell.fg,
-                    bg: cell.bg,
-                    bold: cell.flags.contains(Flags::BOLD),
-                    italic: cell.flags.contains(Flags::ITALIC),
-                    underline: cell.flags.contains(Flags::UNDERLINE),
-                    strikethrough: cell.flags.contains(Flags::STRIKEOUT),
-                    inverse: cell.flags.contains(Flags::INVERSE),
-                    hidden: cell.flags.contains(Flags::HIDDEN),
-                    zerowidth: cell
-                        .zerowidth()
-                        .map(|chars| chars.to_vec().into_boxed_slice()),
-                    hyperlink: cell.hyperlink().map(|link| Arc::from(link.uri())),
-                    spacer: cell
-                        .flags
-                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
-                    wide_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
-                });
+            let v_line = row as i32 - offset;
+            if use_alt && v_line < 0 {
+                let hist_ix = hist_len.saturating_sub((-v_line) as usize);
+                let hist_row = self
+                    .alt_scrollback
+                    .row(hist_ix)
+                    .cloned()
+                    .unwrap_or_else(|| RowSnapshot {
+                        text: String::new(),
+                        cells: vec![blank_cell(); cols],
+                        wrapped: false,
+                    });
+                rows.push(hist_row);
+            } else {
+                let mut built = RowSnapshot {
+                    text: String::with_capacity(cols),
+                    cells: Vec::with_capacity(cols),
+                    wrapped: false,
+                };
+                fill_grid_row(&self.term, v_line, &mut built);
+                rows.push(built);
             }
-            rows.push(RowSnapshot {
-                text: text.trim_end().to_owned(),
-                cells,
-                wrapped,
-            });
         }
 
-        let alt_screen = self.alt_screen();
-        let top_abs_line = if alt_screen {
-            0
-        } else {
-            self.rowlog.dropped + (grid.history_size().saturating_sub(grid.display_offset())) as u64
-        };
         Snapshot {
             size: Size {
                 rows: rows_count,
@@ -1149,53 +1204,38 @@ impl TerminalModel {
             rows,
             cursor_row: grid.cursor.point.line.0.max(0) as usize,
             cursor_col: grid.cursor.point.column.0,
-            history_size: grid.history_size(),
+            history_size: self.history_size(),
             revision: self.revision,
-            display_offset: grid.display_offset(),
-            top_abs_line,
+            display_offset: self.display_offset(),
+            top_abs_line: self.top_abs_line(),
             alt_screen,
         }
     }
 
     /// 取某一格的前景/背景，测试和后续高亮会用到。
     pub fn cell(&self, row: usize, col: usize) -> CellSnapshot {
-        let grid = self.term.grid();
-        let offset = grid.display_offset() as i32;
-        let cell = &grid[Line(row as i32 - offset)][Column(col)];
-        CellSnapshot {
-            ch: cell.c,
-            fg: cell.fg,
-            bg: cell.bg,
-            bold: cell.flags.contains(Flags::BOLD),
-            italic: cell.flags.contains(Flags::ITALIC),
-            underline: cell.flags.contains(Flags::UNDERLINE),
-            strikethrough: cell.flags.contains(Flags::STRIKEOUT),
-            inverse: cell.flags.contains(Flags::INVERSE),
-            hidden: cell.flags.contains(Flags::HIDDEN),
-            zerowidth: cell
-                .zerowidth()
-                .map(|chars| chars.to_vec().into_boxed_slice()),
-            hyperlink: cell.hyperlink().map(|link| Arc::from(link.uri())),
-            spacer: cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
-            wide_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
+        let offset = self.display_offset() as i32;
+        let v_line = row as i32 - offset;
+        if self.alt_screen() && self.alt_scrollback.is_enabled() && v_line < 0 {
+            let hist_ix = self.alt_scrollback.len().saturating_sub((-v_line) as usize);
+            return self
+                .alt_scrollback
+                .row(hist_ix)
+                .and_then(|r| r.cells.get(col))
+                .cloned()
+                .unwrap_or_else(blank_cell);
         }
+        read_grid_cell(&self.term, v_line, col)
     }
 
     /// 取两个可见区坐标之间的文字（含端点），按行拼接，行尾空白去掉。
     pub fn text_between(&self, start: (usize, usize), end: (usize, usize)) -> String {
-        let grid = self.term.grid();
-        let rows_count = grid.screen_lines();
+        let rows_count = self.term.grid().screen_lines();
         if rows_count == 0 {
             return String::new();
         }
         let last_row = rows_count - 1;
-        let top = if self.alt_screen() {
-            0
-        } else {
-            self.rowlog.dropped + (grid.history_size().saturating_sub(grid.display_offset())) as u64
-        };
+        let top = self.top_abs_line();
         self.text_between_abs(
             (top + start.0.min(last_row) as u64, start.1),
             (top + end.0.min(last_row) as u64, end.1),
@@ -1216,8 +1256,16 @@ impl TerminalModel {
         if rows_count == 0 || cols == 0 {
             return String::new();
         }
+        let use_alt = self.alt_screen() && self.alt_scrollback.is_enabled();
         let (min_abs, history) = if self.alt_screen() {
-            (0u64, 0u64)
+            if use_alt {
+                (
+                    self.alt_scrollback.dropped(),
+                    self.alt_scrollback.len() as u64,
+                )
+            } else {
+                (0u64, 0u64)
+            }
         } else {
             (self.rowlog.dropped, grid.history_size() as u64)
         };
@@ -1236,10 +1284,14 @@ impl TerminalModel {
             end
         };
         let mut out = String::new();
+        let mut scratch = RowSnapshot {
+            text: String::new(),
+            cells: Vec::with_capacity(cols),
+            wrapped: false,
+        };
 
         for abs in clamped_start.0..=clamped_end.0 {
-            let idx = (abs - min_abs) as i32;
-            let grid_line = &grid[Line(idx - history as i32)];
+            let idx = (abs - min_abs) as i64;
             let from = if abs == clamped_start.0 {
                 clamped_start.1
             } else {
@@ -1250,32 +1302,266 @@ impl TerminalModel {
             } else {
                 cols - 1
             };
-            let mut line = String::new();
-            for col in from..=to.min(cols - 1) {
-                let cell = &grid_line[Column(col)];
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
-                    continue;
+            let row_ref: Option<&RowSnapshot> = if use_alt && (idx as u64) < history {
+                self.alt_scrollback.row(idx as usize)
+            } else {
+                fill_grid_row(&self.term, (idx - history as i64) as i32, &mut scratch);
+                Some(&scratch)
+            };
+            if let Some(row) = row_ref {
+                let mut line = String::new();
+                for col in from..=to.min(row.cells.len().saturating_sub(1)) {
+                    let cell = &row.cells[col];
+                    if cell.spacer {
+                        continue;
+                    }
+                    line.push(cell.ch);
+                    if let Some(zerowidth) = &cell.zerowidth {
+                        line.extend(zerowidth.iter());
+                    }
                 }
-                line.push(cell.c);
-                if let Some(zerowidth) = cell.zerowidth() {
-                    line.extend(zerowidth);
+                let continues = abs < clamped_end.0 && row.wrapped;
+                // 软折行接着往下选时，行尾的空格是那串字符本身的（折行正好断在空格上），不能去掉。
+                out.push_str(if continues { &line } else { line.trim_end() });
+                if abs < clamped_end.0 && !row.wrapped {
+                    // 行间换行只在真正的硬换行处插：软折行（上一行放不下延续下来）复制出来
+                    // 还是原来的一串字符，不带分行。
+                    out.push('\n');
                 }
-            }
-            let wrapped =
-                (0..cols).any(|col| grid_line[Column(col)].flags.contains(Flags::WRAPLINE));
-            let continues = abs < clamped_end.0 && wrapped;
-            // 软折行接着往下选时，行尾的空格是那串字符本身的（折行正好断在空格上），不能去掉。
-            out.push_str(if continues { &line } else { line.trim_end() });
-            if abs < clamped_end.0 && !wrapped {
-                // 行间换行只在真正的硬换行处插：软折行（上一行放不下延续下来）复制出来
-                // 还是原来的一串字符，不带分行。
-                out.push('\n');
             }
         }
         out
+    }
+}
+
+fn read_grid_cell(term: &Term<Listener>, line: i32, col: usize) -> CellSnapshot {
+    let cell = &term.grid()[Line(line)][Column(col)];
+    CellSnapshot {
+        ch: cell.c,
+        fg: cell.fg,
+        bg: cell.bg,
+        bold: cell.flags.contains(Flags::BOLD),
+        italic: cell.flags.contains(Flags::ITALIC),
+        underline: cell.flags.contains(Flags::UNDERLINE),
+        strikethrough: cell.flags.contains(Flags::STRIKEOUT),
+        inverse: cell.flags.contains(Flags::INVERSE),
+        hidden: cell.flags.contains(Flags::HIDDEN),
+        zerowidth: cell
+            .zerowidth()
+            .map(|chars| chars.to_vec().into_boxed_slice()),
+        hyperlink: cell.hyperlink().map(|link| Arc::from(link.uri())),
+        spacer: cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
+        wide_spacer: cell.flags.contains(Flags::WIDE_CHAR_SPACER),
+    }
+}
+
+fn fill_grid_row(term: &Term<Listener>, line: i32, out: &mut RowSnapshot) {
+    let grid = term.grid();
+    let cols = grid.columns();
+    out.cells.clear();
+    out.wrapped = false;
+    for col in 0..cols {
+        let cell = &grid[Line(line)][Column(col)];
+        // 软折行标志（WRAPLINE）打在这一行的行尾格上；重排后可能在行内其他格，任一格有就算。
+        out.wrapped |= cell.flags.contains(Flags::WRAPLINE);
+        out.cells.push(read_grid_cell(term, line, col));
+    }
+    rebuild_row_text(&out.cells, &mut out.text);
+}
+
+fn reserve_scroll_with(
+    term: &mut Term<Listener>,
+    processor: &Processor,
+    history_limit: usize,
+    cap_raised: &mut bool,
+    incoming: usize,
+) {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return;
+    }
+    let reach = processor.sync_bytes_count().saturating_add(incoming);
+    if reach <= HISTORY_SLACK {
+        return;
+    }
+    let cap = history_limit.saturating_add(reach.min(MAX_SYNC_SCROLL));
+    term.grid_mut().update_history(cap);
+    *cap_raised = true;
+}
+
+fn trim_history_with(
+    term: &mut Term<Listener>,
+    history_limit: usize,
+    rowlog: &mut RowLog,
+    main_history: &mut usize,
+    cap_raised: &mut bool,
+) {
+    let grid = term.grid_mut();
+    let history = grid.history_size();
+    if history > history_limit {
+        rowlog.dropped += (history - history_limit) as u64;
+        grid.update_history(history_limit);
+        grid.update_history(history_limit.saturating_add(HISTORY_SLACK));
+    } else if *cap_raised {
+        grid.update_history(history_limit.saturating_add(HISTORY_SLACK));
+    }
+    *cap_raised = false;
+    *main_history = grid.history_size();
+}
+
+fn track_rows_with(
+    term: &mut Term<Listener>,
+    history_limit: usize,
+    rowlog: &mut RowLog,
+    main_history: &mut usize,
+    cap_raised: &mut bool,
+    now: Option<i64>,
+) {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return;
+    }
+    trim_history_with(term, history_limit, rowlog, main_history, cap_raised);
+    let grid = term.grid();
+    let history = grid.history_size() as u64;
+    let rows = grid.screen_lines();
+    let cursor_row = grid.cursor.point.line.0.max(0) as usize;
+    let screen_top = rowlog.dropped + history;
+    if rowlog.stale {
+        rowlog.clear_times();
+        rowlog.stamped_upto = screen_top;
+        rowlog.stale = false;
+    }
+    rowlog.fit(screen_top + rows as u64);
+    for abs in rowlog.stamped_upto.max(rowlog.dropped)..screen_top {
+        rowlog.stamp(abs, now);
+    }
+    rowlog.stamped_upto = screen_top;
+    for row_ix in 0..rows {
+        let abs = screen_top + row_ix as u64;
+        if rowlog.time_of(abs).is_some() {
+            continue;
+        }
+        if row_ix < cursor_row || !grid[Line(row_ix as i32)].is_clear() {
+            rowlog.stamp(abs, now);
+        }
+    }
+}
+
+struct TermHostRef<'a> {
+    term: &'a Term<Listener>,
+}
+
+impl AltCaptureView for TermHostRef<'_> {
+    fn screen_rows(&self) -> usize {
+        self.term.grid().screen_lines()
+    }
+
+    fn screen_cols(&self) -> usize {
+        self.term.grid().columns()
+    }
+
+    fn cursor_point(&self) -> (usize, usize) {
+        let point = self.term.grid().cursor.point;
+        (point.line.0.max(0) as usize, point.column.0)
+    }
+
+    fn in_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    fn row_is_wrapped(&self, row: usize) -> bool {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        (0..cols).any(|col| {
+            grid[Line(row as i32)][Column(col)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        })
+    }
+
+    fn capture_line(&self, row: usize, out: &mut RowSnapshot) {
+        fill_grid_row(self.term, row as i32, out);
+    }
+}
+
+struct TermHostMut<'a> {
+    term: &'a mut Term<Listener>,
+    processor: &'a mut Processor,
+    history_limit: usize,
+    rowlog: &'a mut RowLog,
+    main_history: &'a mut usize,
+    cap_raised: &'a mut bool,
+}
+
+impl AltCaptureView for TermHostMut<'_> {
+    fn screen_rows(&self) -> usize {
+        self.term.grid().screen_lines()
+    }
+
+    fn screen_cols(&self) -> usize {
+        self.term.grid().columns()
+    }
+
+    fn cursor_point(&self) -> (usize, usize) {
+        let point = self.term.grid().cursor.point;
+        (point.line.0.max(0) as usize, point.column.0)
+    }
+
+    fn in_alt_screen(&self) -> bool {
+        self.term.mode().contains(TermMode::ALT_SCREEN)
+    }
+
+    fn row_is_wrapped(&self, row: usize) -> bool {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        (0..cols).any(|col| {
+            grid[Line(row as i32)][Column(col)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        })
+    }
+
+    fn capture_line(&self, row: usize, out: &mut RowSnapshot) {
+        fill_grid_row(self.term, row as i32, out);
+    }
+}
+
+impl AltCaptureHost for TermHostMut<'_> {
+    fn feed_raw(&mut self, bytes: &[u8]) {
+        self.processor.advance(self.term, bytes);
+    }
+
+    fn feed_primary_slice(&mut self, bytes: &[u8], now: Option<i64>) {
+        for chunk in bytes.chunks(FEED_SLICE) {
+            reserve_scroll_with(
+                self.term,
+                self.processor,
+                self.history_limit,
+                self.cap_raised,
+                chunk.len(),
+            );
+            self.processor.advance(self.term, chunk);
+            track_rows_with(
+                self.term,
+                self.history_limit,
+                self.rowlog,
+                self.main_history,
+                self.cap_raised,
+                now,
+            );
+        }
+    }
+
+    fn track_primary_rows(&mut self, now: Option<i64>) {
+        track_rows_with(
+            self.term,
+            self.history_limit,
+            self.rowlog,
+            self.main_history,
+            self.cap_raised,
+            now,
+        );
     }
 }
 
@@ -3136,5 +3422,167 @@ mod tests {
             }
             stats("只有 Alacritty 重排", &samples);
         }
+    }
+
+    #[test]
+    fn alternate_screen_captures_scrolled_lines_for_scroll_search_and_copy() {
+        let mut term = model(5, 30, 100);
+        term.feed(b"primary before\r\n");
+        term.feed(b"\x1b[?1049h");
+        for i in 0..40 {
+            term.feed(format!("alt line {i}\r\n").as_bytes());
+        }
+        assert!(term.alt_screen());
+        assert!(term.history_size() >= 30, "history={}", term.history_size());
+
+        let found = term.search("alt line 3", false);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].start.0 < 0, "旧行在备用屏回滚里：{found:?}");
+        term.scroll_to_line(found[0].start.0);
+        assert!(term.display_offset() > 0);
+        assert!(term.cursor_visible().is_none(), "滚回历史时隐藏光标");
+        assert!(
+            term.snapshot()
+                .rows
+                .iter()
+                .any(|row| row.text == "alt line 3")
+        );
+
+        let row_ix = term
+            .snapshot()
+            .rows
+            .iter()
+            .position(|row| row.text == "alt line 3")
+            .unwrap();
+        assert_eq!(term.text_between((row_ix, 0), (row_ix, 9)), "alt line 3");
+
+        term.scroll_to_top();
+        assert_eq!(term.snapshot().rows[0].text, "alt line 0");
+        term.scroll_to_bottom();
+        assert_eq!(term.display_offset(), 0);
+        assert!(term.cursor_visible().is_some());
+
+        // 退出备用屏幕后恢复主屏幕，备用屏内容不会留在主屏幕里。
+        term.feed(b"\x1b[?1049l");
+        assert!(!term.alt_screen());
+        assert!(term.search("alt line", false).is_empty());
+        assert_eq!(screen_text(&term)[0], "primary before");
+    }
+
+    #[test]
+    fn alternate_screen_with_status_bar_decstbm_captures_top_rows_only() {
+        let mut term = model(5, 30, 100);
+        // 第 1..=4 行为滚动区，第 5 行为固定状态栏（模拟 screen hardstatus）。
+        term.feed(b"\x1b[?1049h\x1b[5;1H[0] bash\x1b[1;4r\x1b[1;1H");
+        for i in 0..20 {
+            term.feed(format!("cmd out {i}\r\n").as_bytes());
+        }
+        assert!(term.history_size() >= 15);
+        assert_eq!(term.snapshot().rows[4].text, "[0] bash");
+        assert_eq!(term.search("cmd out 0", false).len(), 1);
+
+        // 滚动区起点不是第 1 行（下方分屏）时不能误捕获第 0 行。
+        let before = term.history_size();
+        term.feed(b"\x1b[2;4r\x1b[4;1Hinner0\r\ninner1\r\ninner2\r\n");
+        assert_eq!(term.history_size(), before);
+    }
+
+    #[test]
+    fn alternate_screen_captures_su_dl_ind_soft_wrap_and_cjk() {
+        let mut term = model(4, 10, 100);
+        term.feed(b"\x1b[?1049h");
+        term.feed(b"aaaa\r\nbbbb\r\ncccc\r\ndddd");
+        // SU 向上滚两行，再回到第 1 行用 DL 删 1 行，再在底行用 ESC D 滚动。
+        term.feed(b"\x1b[2S\x1b[1;1H\x1b[1M\x1b[4;1Hlast\x1bD");
+        assert!(term.history_size() >= 4);
+        assert_eq!(term.search("aaaa", false).len(), 1);
+        assert_eq!(term.search("bbbb", false).len(), 1);
+        assert_eq!(term.search("cccc", false).len(), 1);
+
+        // 底行自动软换行 + 跨行搜索（含中文双宽字符，按字节切片投递）。
+        let wrap_stream = "\r\nabcdefghijklmno\r\n你好世界测试行\r\ntail\r\n".as_bytes();
+        for piece in wrap_stream.chunks(2) {
+            term.feed(piece);
+        }
+        let cross = term.search("fghijkl", false);
+        assert_eq!(cross.len(), 1);
+        assert!(cross[0].start.0 < cross[0].end.0);
+        assert_eq!(term.search("世界测", false).len(), 1);
+    }
+
+    #[test]
+    fn alternate_screen_sync_update_2026_captures_all_scrolled_lines() {
+        let mut term = model(4, 24, 100);
+        term.feed(b"\x1b[?1049h");
+        term.feed(b"\x1b[?2026h");
+        for i in 0..20 {
+            term.feed(format!("sync line {i}\r\n").as_bytes());
+        }
+        assert_eq!(term.history_size(), 0, "同步期间界面不动");
+        term.feed(b"\x1b[?2026l");
+        assert!(term.history_size() >= 15);
+        assert_eq!(term.search("sync line 0", false).len(), 1);
+
+        // 超时兜底也能放出并捕获所有滚动行。
+        term.feed(b"\x1b[?2026h");
+        for i in 20..30 {
+            term.feed(format!("sync line {i}\r\n").as_bytes());
+        }
+        assert!(term.expire_sync_at(Instant::now() + std::time::Duration::from_secs(1)));
+        assert_eq!(term.search("sync line 20", false).len(), 1);
+    }
+
+    #[test]
+    fn alternate_screen_resize_reflows_history_and_matches_viewport_width() {
+        let mut term = model(4, 12, 100);
+        term.feed(b"\x1b[?1049h");
+        term.feed(b"0123456789ABCDEFGH\r\n");
+        for i in 0..10 {
+            term.feed(format!("pad {i}\r\n").as_bytes());
+        }
+        for cols in [30, 8, 20, 12] {
+            term.resize(Size { rows: 4, cols });
+            term.scroll_to_top();
+            let snap = term.snapshot();
+            assert!(snap.rows.iter().all(|row| row.cells.len() == cols));
+            assert_eq!(term.search("89ABCD", false).len(), 1, "cols={cols}");
+        }
+    }
+
+    #[test]
+    fn disabling_alt_screen_scrollback_clears_and_stops_capturing() {
+        let mut term = model(4, 20, 100);
+        term.feed(b"\x1b[?1049h");
+        for i in 0..20 {
+            term.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(term.history_size() > 0);
+        term.scroll(5);
+        assert_eq!(term.display_offset(), 5);
+
+        term.set_alt_screen_scrollback(false);
+        assert_eq!(term.history_size(), 0);
+        assert_eq!(term.display_offset(), 0);
+        term.feed(b"more\r\n\r\n\r\n\r\n");
+        assert_eq!(term.history_size(), 0);
+
+        term.set_alt_screen_scrollback(true);
+        for i in 0..10 {
+            term.feed(format!("resumed {i}\r\n").as_bytes());
+        }
+        assert!(term.history_size() > 0);
+    }
+
+    #[test]
+    fn scrolled_back_alt_screen_stays_anchored_on_new_output() {
+        let mut term = model(4, 20, 100);
+        term.feed(b"\x1b[?1049h");
+        for i in 0..20 {
+            term.feed(format!("log {i}\r\n").as_bytes());
+        }
+        term.scroll(5);
+        let anchored = term.snapshot().rows[0].text.clone();
+        term.feed(b"log 20\r\nlog 21\r\nlog 22\r\n");
+        assert_eq!(term.snapshot().rows[0].text, anchored);
     }
 }

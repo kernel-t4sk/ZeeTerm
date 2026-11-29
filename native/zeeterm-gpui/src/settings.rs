@@ -192,6 +192,10 @@ pub struct UiSettings {
     pub line_height: f32,
     /// 回滚行数（新开的和已开的窗格都用它）。
     pub scrollback: usize,
+    /// 在备用屏幕（`screen` / `tmux` / `less` 等全屏程序）里也保留顶部滚出的历史以便上滑与搜索。
+    /// 默认开；缺失 / 坏值按「开」（见 [`lenient_true`]）。
+    #[serde(deserialize_with = "lenient_true")]
+    pub alt_screen_scrollback: bool,
     pub cursor: CursorShape,
     /// 光标闪烁（0.2.14 `terminal_cursor_blink`，默认开）。
     pub cursor_blink: bool,
@@ -271,6 +275,7 @@ impl Default for UiSettings {
             font_size: DEFAULT_FONT_SIZE,
             line_height: DEFAULT_LINE_HEIGHT,
             scrollback: DEFAULT_SCROLLBACK,
+            alt_screen_scrollback: true,
             cursor: CursorShape::default(),
             cursor_blink: true,
             ime_english: true,
@@ -359,6 +364,7 @@ impl UiSettings {
         self.font_size = d.font_size;
         self.line_height = d.line_height;
         self.scrollback = d.scrollback;
+        self.alt_screen_scrollback = d.alt_screen_scrollback;
         self.show_latency = d.show_latency;
         self.show_line_numbers = d.show_line_numbers;
         self.show_timestamps = d.show_timestamps;
@@ -865,6 +871,7 @@ mod tests {
             font_size: 20.0,
             line_height: 1.5,
             scrollback: 12345,
+            alt_screen_scrollback: false,
             cursor: CursorShape::Bar,
             cursor_blink: false,
             ime_english: false,
@@ -925,6 +932,7 @@ mod tests {
         expected.font_size = d.font_size;
         expected.line_height = d.line_height;
         expected.scrollback = d.scrollback;
+        expected.alt_screen_scrollback = d.alt_screen_scrollback;
         expected.show_latency = d.show_latency;
         expected.show_line_numbers = d.show_line_numbers;
         expected.show_timestamps = d.show_timestamps;
@@ -1528,6 +1536,7 @@ mod tests {
             font_size: 17.0,
             line_height: 1.5,
             scrollback: 25_000,
+            alt_screen_scrollback: false,
             cursor: CursorShape::Bar,
             cursor_blink: false,
             ime_english: false,
@@ -1696,6 +1705,38 @@ mod tests {
         };
         off.save_to(&path).unwrap();
         assert!(!UiSettings::load_from(&path).unwrap().osc52_write);
+    }
+
+    #[test]
+    fn alt_screen_scrollback_defaults_on_and_survives_old_or_bad_files() {
+        assert!(UiSettings::default().alt_screen_scrollback, "新装默认开");
+        let (_dir_guard, dir) = temp_dir("alt-scrollback-defaults");
+        let path = dir.join("ui-settings.json");
+        let read = |json: &str| {
+            std::fs::write(&path, json.as_bytes()).unwrap();
+            UiSettings::load_from(&path).expect("读得出来")
+        };
+        assert!(
+            read(r#"{"font_size": 15.0}"#).alt_screen_scrollback,
+            "老文件没有字段"
+        );
+        for bad in ["\"no\"", "0", "null", "[]", "{}"] {
+            let loaded = read(&format!(
+                r#"{{"font_size": 15.0, "alt_screen_scrollback": {bad}}}"#
+            ));
+            assert!(loaded.alt_screen_scrollback, "坏值 {bad} 按开");
+            assert_eq!(loaded.font_size, 15.0, "坏值 {bad} 不连累别的字段");
+        }
+        assert!(
+            !read(r#"{"alt_screen_scrollback": false}"#).alt_screen_scrollback,
+            "明确关掉的保持关"
+        );
+        let off = UiSettings {
+            alt_screen_scrollback: false,
+            ..UiSettings::default()
+        };
+        off.save_to(&path).unwrap();
+        assert!(!UiSettings::load_from(&path).unwrap().alt_screen_scrollback);
     }
 
     #[test]

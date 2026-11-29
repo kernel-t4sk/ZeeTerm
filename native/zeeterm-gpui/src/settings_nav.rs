@@ -208,6 +208,7 @@ impl SettingsSection {
                 "font-size",
                 "line-height",
                 "scrollback",
+                "alt-screen-scrollback",
                 "show-latency",
                 "cursor-style",
                 "cursor-blink",
@@ -275,8 +276,8 @@ impl SettingsSection {
             Self::General => &["language", "start-hidden", "confirm-close-tab"],
             // 主机树的属性面板、虚线连接线开关：0.2.14 的树一直画线，没有这两个开关。
             Self::Appearance => &["host-info-panel", "host-tree-guides"],
-            // 括号粘贴：0.2.14 没有这一项（xterm 自动跟随远端）；延迟徽标同样是 ZeeTerm 新增。
-            Self::Terminal => &["bracketed-paste", "show-latency"],
+            // 括号粘贴：0.2.14 没有这一项（xterm 自动跟随远端）；延迟徽标、备用屏回滚同样是 ZeeTerm 新增。
+            Self::Terminal => &["bracketed-paste", "show-latency", "alt-screen-scrollback"],
             // X11 转发与自动重连：0.2.14 没有。
             Self::Connection => &["auto-reconnect", "x11"],
             // 整个「锁屏」分类都是 ZeeTerm 新增的（0.2.14 没有）。

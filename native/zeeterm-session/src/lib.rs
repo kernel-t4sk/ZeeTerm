@@ -457,6 +457,15 @@ impl<F: ByteFilter> SessionPump<F> {
         self.model.set_history(history);
     }
 
+    /// 开关「在备用屏幕保留回滚历史」（`screen` / `tmux` / `less` 等）。
+    pub fn set_alt_screen_scrollback(&mut self, enabled: bool) {
+        self.model.set_alt_screen_scrollback(enabled);
+    }
+
+    pub fn alt_screen_scrollback(&self) -> bool {
+        self.model.alt_screen_scrollback()
+    }
+
     /// 当前的回滚上限。
     pub fn history_limit(&self) -> usize {
         self.model.history_limit()

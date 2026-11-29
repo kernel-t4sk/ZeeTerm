@@ -92,6 +92,8 @@ enum SettingsViewMsg {
     LineHeightDescription,
     ScrollbackTitle,
     ScrollbackDescription,
+    AltScreenScrollbackTitle,
+    AltScreenScrollbackDescription,
     // ---- 终端 · 光标 ----
     CursorTitle,
     CursorBlinkTitle,
@@ -207,6 +209,10 @@ impl Msg for SettingsViewMsg {
             Self::ScrollbackTitle => "回滚行数",
             Self::ScrollbackDescription => {
                 "1000～100000，松手后对已开的和新开的终端都生效；调小会丢掉最旧的行"
+            }
+            Self::AltScreenScrollbackTitle => "备用屏幕保留回滚历史",
+            Self::AltScreenScrollbackDescription => {
+                "在 screen、tmux、less 等全屏程序内也保存顶部滚出的输出，方便直接上滑回看和搜索；关闭时立即清空已保存的备用屏历史"
             }
             Self::CursorTitle => "光标",
             Self::CursorBlinkTitle => "光标闪烁",
@@ -338,6 +344,10 @@ impl Msg for SettingsViewMsg {
             Self::ScrollbackTitle => "Scrollback Lines",
             Self::ScrollbackDescription => {
                 "1000–100000; applies to open and new terminals when you release the slider; lowering it discards the oldest lines"
+            }
+            Self::AltScreenScrollbackTitle => "Save scrollback in alternate screen",
+            Self::AltScreenScrollbackDescription => {
+                "Keep lines scrolled off the top while inside full-screen programs (screen, tmux, less) so you can scroll up and search; turning it off clears saved alternate-screen history"
             }
             Self::CursorTitle => "Cursor",
             Self::CursorBlinkTitle => "Blinking cursor",
@@ -1236,6 +1246,15 @@ fn font_section(
         font_row(ws, s, tokens),
         line_height_row(ws, s, tokens),
         scrollback_row(ws, s, tokens, cx),
+        switch_row(
+            "alt-screen-scrollback",
+            t(SettingsViewMsg::AltScreenScrollbackTitle),
+            t(SettingsViewMsg::AltScreenScrollbackDescription),
+            s.alt_screen_scrollback,
+            |this, cx| this.toggle_alt_screen_scrollback(cx),
+            ws,
+            tokens,
+        ),
     ]);
     card(
         "settings-terminal",
