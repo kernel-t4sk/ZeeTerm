@@ -506,12 +506,15 @@ impl TerminalModel {
     /// 足够正常程序一帧内发完一屏，又不会让卡死的程序冻住画面。
     /// 调用方在每次轮询（含没有新数据的空闲轮询）时调用；`feed` / `feed_local` 开头也会先过一遍。
     pub fn expire_sync(&mut self) -> bool {
-        self.expire_sync_at(Instant::now())
+        self.expire_sync_with(Instant::now(), unix_now())
     }
 
     fn expire_sync_at(&mut self, now: Instant) -> bool {
+        self.expire_sync_with(now, unix_now())
+    }
+
+    fn expire_sync_with(&mut self, now: Instant, unix: Option<i64>) -> bool {
         if let Some(sync_bytes) = self.alt_scrollback.take_expired_sync(now) {
-            let unix = unix_now();
             let mut host = TermHostMut {
                 term: &mut self.term,
                 processor: &mut self.processor,
@@ -549,7 +552,7 @@ impl TerminalModel {
             self.alt_scrollback
                 .reset_region(self.term.grid().screen_lines());
         }
-        self.track_rows(unix_now());
+        self.track_rows(unix);
         self.revision += 1;
         self.content_revision += 1;
         true
@@ -563,7 +566,7 @@ impl TerminalModel {
     /// [`Self::feed_local`]，但「现在几点」由调用方给（给每一行记收到的时间用；测试用它造时间）。
     pub fn feed_local_at(&mut self, bytes: &[u8], now: Option<i64>) {
         // 同步更新已经超时的话，先结束它：否则这段本地文字也会被攒进同步缓冲。
-        self.expire_sync();
+        self.expire_sync_with(Instant::now(), now);
         let kept = {
             let mut queue = self
                 .replies
@@ -605,7 +608,7 @@ impl TerminalModel {
             return 0;
         }
         // 上一轮开的同步更新要是已经超时（远端没发结束序列），先结束它，新来的字节才不会继续被攒着。
-        self.expire_sync();
+        self.expire_sync_with(Instant::now(), now);
         // 先给"不终止的 OSC"封顶：解析器自己的 OSC 缓冲没有上限，远端一直不结束就会无限吃内存。
         // 没超限时这里零拷贝；超限时 `bytes` 是改写后的字节（插了 CAN、丢了超限的尾部），
         // 下面的扫描和切段都按它做，账本（返回值、`stream_pos`）仍按原始长度记。
