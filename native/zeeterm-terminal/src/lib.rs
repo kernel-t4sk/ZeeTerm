@@ -509,6 +509,7 @@ impl TerminalModel {
         self.expire_sync_with(Instant::now(), unix_now())
     }
 
+    #[cfg(test)]
     fn expire_sync_at(&mut self, now: Instant) -> bool {
         self.expire_sync_with(now, unix_now())
     }
